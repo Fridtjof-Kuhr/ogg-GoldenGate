@@ -1,161 +1,135 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+
 import 'package:http/http.dart' as http;
+
 import 'ogg_config.dart';
 import 'operation_utils.dart';
 
+enum OggType {
+  extract('Extracts', 'adminsrvr', 'extracts'),
+  distpath('DistPaths', 'distsrvr', 'sources'),
+  replicat('Replicats', 'adminsrvr', 'replicats');
+
+  const OggType(this.title, this.service, this.resource);
+
+  final String title;
+  final String service;
+  final String resource;
+}
+
+/// A failed call, with a message short enough for a table cell.
+class OggException implements Exception {
+  const OggException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+const _timeout = Duration(seconds: 15);
+const _notAvailable = 'n/a';
+
 extension OggService on OggConfig {
-  Future<String> getUnitNames(String unitType) async {
-    String service = (unitType == 'distpath') ? 'distsrvr' : 'adminsrvr';
-    String path = (unitType == 'distpath') ? 'sources' : '${unitType}s';
-    String url = "${buildUrl(
+  Future<List<String>> getUnitNames(OggType type) async {
+    final response = await _call(type);
+    final items = response['items'];
+    if (items is! List) throw const OggException('Unexpected response');
+    return [
+      for (final item in items)
+        if (item is Map && item['name'] != null) item['name'].toString(),
+    ];
+  }
+
+  Future<String> getStatusFor(OggType type, String name) async {
+    final response = await _call(type, name: name);
+    return response['status']?.toString() ?? _notAvailable;
+  }
+
+  /// Lag in seconds. GoldenGate leaves the value out if nothing was processed.
+  Future<String> getLagFor(OggType type, String name) async {
+    if (type == OggType.distpath) {
+      final response = await _call(type, name: name, action: 'info');
+      return response['lag']?.toString() ?? _notAvailable;
+    }
+    final response = await _call(type,
+        name: name,
+        action: 'command',
+        body: {'command': 'GETLAG', 'isReported': true});
+    final data = response['replyData'];
+    final lag = data is Map ? data['lagResult'] : null;
+    if (lag is! Map) return _notAvailable;
+    final value =
+        type == OggType.extract ? lag['lastRecordLag'] : lag['lowWatermarkLag'];
+    return value?.toString() ?? _notAvailable;
+  }
+
+  /// Operations per minute.
+  Future<String> getThroughputFor(OggType type, String name) async {
+    if (type == OggType.distpath) {
+      final response = await _call(type, name: name, action: 'stats');
+      final hourly = response['tableStatsHourly'];
+      if (hourly is! List) return _notAvailable;
+      final sent = hourly.fold<num>(
+          0, (total, e) => total + (e is Map ? e['lcrSent'] ?? 0 : 0));
+      return (sent / 60).toStringAsFixed(2);
+    }
+    final response = await _call(type, name: name, action: 'command', body: {
+      'command': 'STATS',
+      'arguments': 'reportrate min total totalsonly *.*',
+    });
+    return OperationUtils.totalOperationsPerMinute(response['reply'].toString())
+        .toStringAsFixed(2);
+  }
+
+  /// Calls the REST API and returns the `response` object of the answer.
+  Future<Map<String, dynamic>> _call(
+    OggType type, {
+    String? name,
+    String? action,
+    Map<String, Object>? body,
+  }) async {
+    final base = buildUrl(
       protocol: protocol,
       server: server,
       port: port,
       deployment: deployment,
-      service: service,
-    )}/$path";
+      service: type.service,
+    );
+    final url = Uri.parse([
+      base,
+      type.resource,
+      if (name != null) Uri.encodeComponent(name),
+      if (action != null) action,
+    ].join('/'));
 
-    var request = http.Request('GET', Uri.parse(url));
-    request.headers.addAll(getHeaders());
-    http.StreamedResponse response = await request.send();
-
-    if (response.statusCode == 200) {
-      String responseBody = await response.stream.bytesToString();
-      var jsonResponse = jsonDecode(responseBody);
-
-      if (jsonResponse['response']?['items'] is List) {
-        List<dynamic> items = jsonResponse['response']['items'];
-
-        List<String> names = items
-            .where((item) =>
-                item is Map<String, dynamic> && item.containsKey('name'))
-            .map((item) => item['name'].toString())
-            .toList();
-
-        for (var name in names) {
-          // Replace this with your generic OggUnit logic, e.g., new OggUnit(this, unitType, name).getStatus();
-          print("Found $unitType: $name");
-        }
-
-        return names.isNotEmpty ? names.join(", ") : "No $unitType(s) found";
-      } else {
-        return "Invalid response format";
+    try {
+      final answer = await (body == null
+              ? http.get(url, headers: getHeaders())
+              : http.post(url, headers: getHeaders(), body: jsonEncode(body)))
+          .timeout(_timeout);
+      if (answer.statusCode != 200) {
+        throw OggException(answer.statusCode == 401
+            ? 'Login failed (401)'
+            : 'HTTP ${answer.statusCode}');
       }
-    } else {
-      return "Request failed with status: ${response.statusCode}, ${response.reasonPhrase}";
-    }
-  }
-
-  Future<String> getStatusFor(String unitType, String name) async {
-    final String service = (unitType == 'distpath') ? 'distsrvr' : 'adminsrvr';
-    final String path =
-        (unitType == 'distpath') ? 'sources/$name' : '${unitType}s/$name';
-    final String base = buildUrl(
-      protocol: protocol,
-      server: server,
-      port: port,
-      deployment: deployment,
-      service: service,
-    );
-
-    final Uri url = Uri.parse(
-      (unitType == 'distpath') ? base.replaceAll('/$path', '') : '$base/$path',
-    );
-
-    final request = http.Request('GET', url);
-    request.headers.addAll(getHeaders());
-    final response = await request.send();
-
-    if (response.statusCode != 200) return response.statusCode.toString();
-
-    final jsonData = jsonDecode(await response.stream.bytesToString());
-    if (unitType == 'distpath') {
-      return jsonData['response']['items'][0]['status'].toString();
-    } else {
-      return jsonData['response']['status'].toString();
-    }
-  }
-
-  Future<String> getLagFor(String unitType, String name) async {
-    final String base = buildUrl(
-      protocol: protocol,
-      server: server,
-      port: port,
-      deployment: deployment,
-      service: (unitType == 'distpath') ? 'distsrvr' : 'adminsrvr',
-    );
-    final String path = (unitType == 'distpath')
-        ? 'sources/$name/info'
-        : '${unitType}s/$name/command';
-
-    final Uri url = Uri.parse('$base/$path');
-    final request =
-        http.Request((unitType == 'distpath') ? 'GET' : 'POST', url);
-    request.headers.addAll(getHeaders());
-
-    if (unitType != 'distpath') {
-      request.body = json.encode({"command": "GETLAG", "isReported": true});
-    }
-
-    final response = await request.send();
-    if (response.statusCode != 200) return response.statusCode.toString();
-
-    final jsonData = jsonDecode(await response.stream.bytesToString());
-
-    if (unitType == 'distpath') {
-      return jsonData['response']['lag'].toString();
-    } else {
-      final reply = jsonData['response']['replyData']['lagResult'];
-      final lagValue = (unitType == 'extract')
-          ? reply['lastRecordLag']
-          : reply['lowWatermarkLag'];
-      return lagValue?.toString() ?? 'n/a';
-    }
-  }
-
-  Future<String> getThroughputFor(String unitType, String name) async {
-    final String base = buildUrl(
-      protocol: protocol,
-      server: server,
-      port: port,
-      deployment: deployment,
-      service: (unitType == 'distpath') ? 'distsrvr' : 'adminsrvr',
-    );
-
-    if (unitType == 'distpath') {
-      final Uri url = Uri.parse('$base/sources/$name/stats');
-      final request = http.Request('GET', url);
-      request.headers.addAll(getHeaders());
-      final response = await request.send();
-
-      if (response.statusCode != 200) return response.statusCode.toString();
-      final jsonData = jsonDecode(await response.stream.bytesToString());
-
-      final hourly = jsonData['response']['tableStatsHourly'];
-      double total = 0;
-      for (final item in hourly) {
-        total += item['lcrSent'];
+      final json = jsonDecode(utf8.decode(answer.bodyBytes));
+      if (json is Map && json['response'] is Map<String, dynamic>) {
+        return json['response'] as Map<String, dynamic>;
       }
-
-      return (total / 60).toStringAsFixed(2);
-    } else {
-      final Uri url = Uri.parse('$base/${unitType}s/$name/command');
-      final request = http.Request('POST', url);
-      request.headers.addAll(getHeaders());
-      request.body = json.encode({
-        "command": "STATS",
-        "arguments": "reportrate min total totalsonly *.*"
-      });
-
-      final response = await request.send();
-      if (response.statusCode != 200) return response.statusCode.toString();
-
-      final jsonData = jsonDecode(await response.stream.bytesToString());
-      final output = jsonData.toString(); // Raw string for parsing
-
-      // Assuming you have a helper like before
-      final ops = OperationUtils.calculateTotalOperations(output);
-      return ops.toString();
+      throw const OggException('Unexpected response');
+    } on TimeoutException {
+      throw const OggException('Timeout');
+    } on HandshakeException {
+      throw const OggException('Certificate not trusted');
+    } on FormatException {
+      throw const OggException('Unexpected response');
+    } on SocketException {
+      throw const OggException('Not reachable');
+    } on http.ClientException {
+      throw const OggException('Not reachable');
     }
   }
 }

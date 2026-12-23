@@ -24,13 +24,15 @@ class OggConfigAdapter extends TypeAdapter<OggConfig> {
       username: fields[4] as String,
       password: fields[5] as String,
       active: fields[6] as bool,
+      trustedCertificates:
+          fields[7] == null ? [] : (fields[7] as List).cast<String>(),
     );
   }
 
   @override
   void write(BinaryWriter writer, OggConfig obj) {
     writer
-      ..writeByte(7)
+      ..writeByte(8)
       ..writeByte(0)
       ..write(obj.server)
       ..writeByte(1)
@@ -44,7 +46,9 @@ class OggConfigAdapter extends TypeAdapter<OggConfig> {
       ..writeByte(5)
       ..write(obj.password)
       ..writeByte(6)
-      ..write(obj.active);
+      ..write(obj.active)
+      ..writeByte(7)
+      ..write(obj.trustedCertificates);
   }
 
   @override
